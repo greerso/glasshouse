@@ -11,7 +11,8 @@ import {
     type ApplyMinutesInput,
     type ApplyMinutesResult,
 } from './votes/apply.ts';
-import { extractPdfText } from './votes/pdftext.ts';
+import { extractMinutesText, type ExtractMinutesResult } from './votes/pdftext.ts';
+import { MINUTES_PARSER_VERSION } from './votes/types.ts';
 
 export type IngestResult = {
     meetingId: string;
@@ -45,6 +46,7 @@ export type IngestEventDeps = {
     cityId: string;
     publicFilesBaseUrl: string;
     s3Bucket: string;
+    extractMinutesText?: (bytes: Uint8Array) => Promise<ExtractMinutesResult>;
     extractPdfText?: (bytes: Uint8Array) => Promise<string>;
     applyMinutesPdf?: (deps: ApplyMinutesDeps, input: ApplyMinutesInput) => Promise<ApplyMinutesResult>;
 };
@@ -118,7 +120,9 @@ export async function ingestEvent(
     const votesObs = await Promise.all(
         minutesLike.map((row) => deps.oc.getObservations(`champds:votes:${row.att.CustomerMediaID}`)),
     );
-    const allVotesKnown = minutesLike.every((_, i) => votesObs[i].length > 0);
+    const allVotesKnown = minutesLike.every((_, i) =>
+        votesObs[i].some((obs) => obs.contentHash.startsWith(`${MINUTES_PARSER_VERSION}:`)),
+    );
     if (existing[0]?.contentHash === detailHash && allMediaKnown && allVotesKnown) {
         return { meetingId, action: 'skipped', subjectCount: mapped.length };
     }
@@ -173,10 +177,14 @@ export async function ingestEvent(
 
     // After this meeting's subjects exist so same-meeting Minutes can match them.
     const apply = deps.applyMinutesPdf ?? applyMinutesPdf;
-    const extract = deps.extractPdfText ?? extractPdfText;
+    const applyDeps: ApplyMinutesDeps = deps.extractMinutesText
+        ? { extractMinutesText: deps.extractMinutesText, oc: deps.oc }
+        : deps.extractPdfText
+            ? { extractPdfText: deps.extractPdfText, oc: deps.oc }
+            : { extractMinutesText, oc: deps.oc };
     for (const item of pendingExtract) {
         try {
-            await apply({ extractPdfText: extract, oc: deps.oc }, {
+            const result = await apply(applyDeps, {
                 pdfBytes: item.bytes ?? await deps.mirror.get(item.key),
                 mediaId: item.att.CustomerMediaID,
                 nickname: decodeNick(item.att.MediaNickName),
@@ -184,6 +192,15 @@ export async function ingestEvent(
                 administrativeBodyId: input.bodyId,
                 fromMinutesSlot: item.fromMinutesSlot,
             });
+            if (result.action === 'unparseable') {
+                console.warn('minutes attachment unparseable', {
+                    mediaId: item.att.CustomerMediaID,
+                    meetingId,
+                    format: result.format,
+                    reason: result.reason,
+                    detail: result.detail,
+                });
+            }
         } catch (err) {
             console.error(`extract votes media ${item.att.CustomerMediaID} failed`, err);
         }

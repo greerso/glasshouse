@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { ingestEvent, runCycle } from './orchestrate.ts';
 import type { ChampdsEvent, ChampdsListEvent } from './champds/types.ts';
+import { buildZip, wrapDocumentXml } from '../test/docxFixture.ts';
+import { unparseableObservationHash } from './votes/apply.ts';
 
 const fixture: ChampdsEvent = JSON.parse(
     readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../docs/research/champds/event-390.json'), 'utf8'),
@@ -242,4 +244,106 @@ test('a new event POSTs champds-{id} unreleased, then releases after subjects', 
     assert.ok(created);
     assert.equal((created.payload as { meetingId: string }).meetingId, 'champds-387');
     assert.equal(h.calls.some((c) => c.op === 'release' && c.payload === 'champds-387'), true);
+});
+
+test('unparseable minutes logs warning, records unparseable observation, and skips on steady-state re-run', async () => {
+    const h = collect();
+    const htmlBytes = Buffer.from('<!DOCTYPE html><html><body>Error</body></html>');
+    h.champds.downloadPdf = async () => htmlBytes;
+    h.mirror.get = async () => htmlBytes;
+
+    const warnings: unknown[][] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args); };
+    try {
+        const deps = depsOf(h, { applyMinutesPdf: undefined });
+        const first = await ingestEvent(deps, { event: fixture, bodyId: 'thompsons-station-boma' });
+        assert.equal(first.action, 'created');
+
+        const votesObs = h.calls.find(
+            (c) => c.op === 'obs' && (c.payload as { source: string }).source === 'champds:votes:4672',
+        );
+        assert.deepEqual(votesObs?.payload, {
+            source: 'champds:votes:4672',
+            contentHash: unparseableObservationHash('unsupported-format', htmlBytes),
+            meetingId: 'aug11_2026',
+        });
+
+        assert.equal(warnings.length, 1);
+        assert.equal(warnings[0][0], 'minutes attachment unparseable');
+        const meta = warnings[0][1] as Record<string, unknown>;
+        assert.equal(meta.mediaId, 4672);
+        assert.equal(meta.format, 'unknown');
+        assert.equal(meta.reason, 'unsupported-format');
+
+        // Steady-state re-run skips cleanly instead of retrying forever.
+        const second = await ingestEvent(deps, { event: fixture, bodyId: 'thompsons-station-boma' });
+        assert.equal(second.action, 'skipped');
+    } finally {
+        console.warn = origWarn;
+    }
+});
+
+test('older parser version unparseable observation triggers re-extraction', async () => {
+    const h = collect();
+    const docxBytes = buildZip([
+        {
+            name: 'word/document.xml',
+            data: wrapDocumentXml('<w:p><w:r><w:t>No votes here</w:t></w:r></w:p>'),
+            method: 8,
+            useDataDescriptor: true,
+        },
+    ]);
+    h.champds.downloadPdf = async () => docxBytes;
+    h.mirror.get = async () => docxBytes;
+
+    const deps = depsOf(h, { applyMinutesPdf: undefined });
+    await ingestEvent(deps, { event: fixture, bodyId: 'thompsons-station-boma' });
+
+    // Simulate an older parser version observation in the store.
+    await h.oc.upsertObservation({
+        source: 'champds:votes:4672',
+        contentHash: '0:unparseable:pdf-extract-failed:deadbeef',
+        meetingId: 'aug11_2026',
+    });
+
+    const rerun = await ingestEvent(deps, { event: fixture, bodyId: 'thompsons-station-boma' });
+    assert.notEqual(rerun.action, 'skipped');
+    const latest = (await h.oc.getObservations('champds:votes:4672'))[0];
+    assert.match(latest.contentHash, /^1:[0-9a-f]{64}$/);
+});
+
+test('OC API 500 during vote extraction logs error and leaves no votes observation', async () => {
+    const h = collect();
+    const htmlBytes = Buffer.from('<!DOCTYPE html><html><body>Error</body></html>');
+    h.champds.downloadPdf = async () => htmlBytes;
+    h.mirror.get = async () => htmlBytes;
+    const origUpsertObs = h.oc.upsertObservation.bind(h.oc);
+    h.oc.upsertObservation = async (row) => {
+        if (row.source.startsWith('champds:votes:')) {
+            throw new Error('POST observation 500');
+        }
+        return origUpsertObs(row);
+    };
+
+    const errors: unknown[][] = [];
+    const warnings: unknown[][] = [];
+    const origError = console.error;
+    const origWarn = console.warn;
+    console.error = (...args: unknown[]) => { errors.push(args); };
+    console.warn = (...args: unknown[]) => { warnings.push(args); };
+    try {
+        const result = await ingestEvent(depsOf(h, { applyMinutesPdf: undefined }), {
+            event: fixture,
+            bodyId: 'thompsons-station-boma',
+        });
+        assert.equal(result.meetingId, 'aug11_2026');
+        assert.equal(warnings.length, 0);
+        assert.equal(errors.length, 1);
+        assert.match(String(errors[0][0]), /extract votes media 4672 failed/);
+        assert.equal((await h.oc.getObservations('champds:votes:4672')).length, 0);
+    } finally {
+        console.error = origError;
+        console.warn = origWarn;
+    }
 });

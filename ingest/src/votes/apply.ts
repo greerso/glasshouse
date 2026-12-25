@@ -2,6 +2,13 @@ import { createHash } from 'node:crypto';
 import { inferUnanimousVoice } from './infer.ts';
 import { matchSubject } from './match.ts';
 import { parseMinutesText } from './parse.ts';
+import {
+    extractMinutesText,
+    UnparseableMinutesError,
+    type ExtractMinutesResult,
+    type MinutesDocumentFormat,
+    type MinutesUnparseableReason,
+} from './pdftext.ts';
 import { minutesDayBounds, resolveMinutesMeeting, type ListedMeeting } from './resolve.ts';
 import { matchLastName, type RosterPerson } from './roster.ts';
 import type { ExtractedVote, VoteKind, VoteOutcome, VoteSource } from './types.ts';
@@ -36,7 +43,13 @@ export type ListedMeetingWithSubjects = ListedMeeting & {
 export type ApplyMinutesResult =
     | { action: 'applied'; meetingId: string; resultCount: number }
     | { action: 'skipped-no-votes' }
-    | { action: 'skipped'; reason: 'meeting-not-ingested' };
+    | { action: 'skipped'; reason: 'meeting-not-ingested' }
+    | {
+        action: 'unparseable';
+        format: MinutesDocumentFormat;
+        reason: MinutesUnparseableReason;
+        detail: string;
+    };
 
 export type ApplyMinutesInput = {
     pdfBytes: Uint8Array;
@@ -48,7 +61,8 @@ export type ApplyMinutesInput = {
 };
 
 export type ApplyMinutesDeps = {
-    extractPdfText: (bytes: Uint8Array) => Promise<string>;
+    extractMinutesText?: (bytes: Uint8Array) => Promise<ExtractMinutesResult>;
+    extractPdfText?: (bytes: Uint8Array) => Promise<string>;
     oc: {
         listMeetings(from: string, to: string): Promise<ListedMeetingWithSubjects[]>;
         getPeople(administrativeBodyId: string): Promise<RosterPerson[]>;
@@ -61,6 +75,13 @@ export type ApplyMinutesDeps = {
 
 export function votesObservationHash(text: string): string {
     return `${MINUTES_PARSER_VERSION}:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
+}
+
+export function unparseableObservationHash(
+    reason: MinutesUnparseableReason,
+    bytes: Uint8Array,
+): string {
+    return `${MINUTES_PARSER_VERSION}:unparseable:${reason}:${createHash('sha256').update(bytes).digest('hex')}`;
 }
 
 function votesSource(mediaId: number): string {
@@ -76,11 +97,50 @@ function resolveMembers(vote: ExtractedVote, roster: readonly RosterPerson[]): M
     return out;
 }
 
+async function extractText(
+    deps: ApplyMinutesDeps,
+    bytes: Uint8Array,
+): Promise<ExtractMinutesResult> {
+    if (deps.extractMinutesText) return deps.extractMinutesText(bytes);
+    if (deps.extractPdfText) {
+        try {
+            const text = await deps.extractPdfText(bytes);
+            return { ok: true, format: 'pdf', text };
+        } catch (err) {
+            if (err instanceof UnparseableMinutesError) {
+                return {
+                    ok: false,
+                    format: err.format,
+                    reason: err.reason,
+                    detail: err.detail,
+                };
+            }
+            throw err;
+        }
+    }
+    return extractMinutesText(bytes);
+}
+
 export async function applyMinutesPdf(
     deps: ApplyMinutesDeps,
     input: ApplyMinutesInput,
 ): Promise<ApplyMinutesResult> {
-    const text = await deps.extractPdfText(input.pdfBytes);
+    const extracted = await extractText(deps, input.pdfBytes);
+    if (!extracted.ok) {
+        await deps.oc.upsertObservation({
+            source: votesSource(input.mediaId),
+            contentHash: unparseableObservationHash(extracted.reason, input.pdfBytes),
+            meetingId: input.sourceMeetingId,
+        });
+        return {
+            action: 'unparseable',
+            format: extracted.format,
+            reason: extracted.reason,
+            detail: extracted.detail,
+        };
+    }
+
+    const text = extracted.text;
     const parsed = inferUnanimousVoice(parseMinutesText(text));
     const obsHash = votesObservationHash(text);
 
