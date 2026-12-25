@@ -142,3 +142,36 @@ test('extractPdfText throws UnparseableMinutesError on unsupported bytes', async
         },
     );
 });
+
+test('extractMinutesText throws on signal-killed pdftotext instead of classifying as unparseable', async () => {
+    const killedSpawn = (signal?: NodeJS.Signals) => () => {
+        const child = new EventEmitter() as EventEmitter & { stdout: Readable; stderr: Readable };
+        child.stdout = Readable.from(['']);
+        child.stderr = Readable.from(['']);
+        child.stdout.on('end', () => queueMicrotask(() => child.emit('close', null, signal)));
+        return child;
+    };
+
+    await assert.rejects(
+        () => extractMinutesText(Buffer.from('%PDF-1.7\n'), killedSpawn('SIGKILL') as never),
+        /pdftotext terminated by signal SIGKILL/,
+    );
+    await assert.rejects(
+        () => extractMinutesText(Buffer.from('%PDF-1.7\n'), killedSpawn(undefined) as never),
+        /pdftotext terminated by signal unknown/,
+    );
+});
+
+test('extractMinutesText caps long pdftotext stderr in detail at 500 chars', async () => {
+    const calls: { cmd: string; args: string[] }[] = [];
+    const longStderr = 'X'.repeat(800);
+    const res = await extractMinutesText(
+        Buffer.from('%PDF-1.4\ncorrupt'),
+        fakeSpawn(calls, '', 1, longStderr) as never,
+    );
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+        assert.equal(res.reason, 'pdf-extract-failed');
+        assert.equal(res.detail, `pdftotext exited 1: ${'X'.repeat(500)}...`);
+    }
+});

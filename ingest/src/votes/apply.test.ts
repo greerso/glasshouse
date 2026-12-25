@@ -359,3 +359,26 @@ test('unexpected extractor errors still propagate instead of becoming unparseabl
     await assert.rejects(() => applyMinutesPdf(h.deps, june9Input), /OC API 500/);
     assert.equal(h.calls.filter((c) => c.op === 'obs').length, 0);
 });
+
+test('signal-killed pdftotext propagates and does not record an unparseable observation', async () => {
+    const h = collectApply();
+    const killedSpawn = () => {
+        const child = new EventEmitter() as EventEmitter & { stdout: Readable; stderr: Readable };
+        child.stdout = Readable.from(['']);
+        child.stderr = Readable.from(['']);
+        child.stdout.on('end', () => queueMicrotask(() => child.emit('close', null, 'SIGTERM')));
+        return child;
+    };
+
+    await assert.rejects(
+        () => applyMinutesPdf(
+            {
+                extractMinutesText: (bytes) => extractMinutesText(bytes, killedSpawn as never),
+                oc: h.deps.oc,
+            },
+            { ...june9Input, pdfBytes: Buffer.from('%PDF-1.7\n') },
+        ),
+        /pdftotext terminated by signal SIGTERM/,
+    );
+    assert.equal(h.calls.filter((c) => c.op === 'obs').length, 0);
+});

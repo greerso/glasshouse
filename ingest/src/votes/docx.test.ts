@@ -156,3 +156,92 @@ test('parseDocumentXmlText does not double-decode entities and rejects non-Word 
     const bad = parseDocumentXmlText('not xml at all');
     assert.equal(bad.ok, false);
 });
+
+test('parseDocumentXmlText rejects truncated or unbalanced XML', () => {
+    const midText = parseDocumentXmlText(
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>partial',
+    );
+    assert.equal(midText.ok, false);
+    if (!midText.ok) assert.match(midText.detail, /truncated or unbalanced XML/);
+
+    const midPara = parseDocumentXmlText(
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>ok</w:t></w:r>',
+    );
+    assert.equal(midPara.ok, false);
+    if (!midPara.ok) assert.match(midPara.detail, /truncated or unbalanced XML/);
+
+    const midDel = parseDocumentXmlText(
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:del><w:r><w:t>old</w:t></w:r>',
+    );
+    assert.equal(midDel.ok, false);
+    if (!midDel.ok) assert.match(midDel.detail, /truncated or unbalanced XML/);
+});
+
+test('parseDocumentXmlText rejects NUL and lone UTF-16 surrogate numeric entities', () => {
+    const res = parseDocumentXmlText(
+        wrapDocumentXml('<w:p><w:r><w:t>a&#0;b&#x0;c&#xD800;d&#xDFFF;e&#55296;f&#x1F4C4;</w:t></w:r></w:p>'),
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) {
+        assert.ok(!res.text.includes('\u0000'));
+        assert.equal(res.text, 'a&#0;b&#x0;c&#xD800;d&#xDFFF;e&#55296;f\u{1F4C4}');
+    }
+});
+
+test('parseDocumentXmlText requires WordprocessingML namespace or explicit w: prefix on root', () => {
+    const foreign = parseDocumentXmlText('<document xmlns="http://example.com/other"><body><p><t>hi</t></p></body></document>');
+    assert.equal(foreign.ok, false);
+
+    const bogusDotNs = parseDocumentXmlText(
+        '<document xmlns="http://schemasXopenxmlformats.org/wordprocessingml/2006/main"><body><p><t>hi</t></p></body></document>',
+    );
+    assert.equal(bogusDotNs.ok, false);
+
+    const defaultWml = parseDocumentXmlText(
+        '<document xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><body><p><r><t>Valid default NS</t></r></p></body></document>',
+    );
+    assert.equal(defaultWml.ok, true);
+    if (defaultWml.ok) assert.equal(defaultWml.text, 'Valid default NS');
+});
+
+test('extractDocxText validates EOCD diskEntryCount and per-entry ZIP64 sentinels', () => {
+    const valid = buildZip([
+        { name: 'word/document.xml', data: wrapDocumentXml('<w:p><w:r><w:t>ok</w:t></w:r></w:p>'), method: 8 },
+    ]);
+
+    // Corrupt EOCD diskEntryCount (offset length - 22 + 8) to mismatch total entryCount.
+    const mismatch = Buffer.from(valid);
+    mismatch.writeUInt16LE(2, mismatch.length - 22 + 8);
+    const mismatchRes = extractDocxText(mismatch);
+    assert.equal(mismatchRes.ok, false);
+    if (!mismatchRes.ok) {
+        assert.equal(mismatchRes.format, 'zip');
+        assert.match(mismatchRes.detail, /EOCD entry count mismatch/);
+    }
+
+    // Set EOCD diskEntryCount to 0xffff (ZIP64 sentinel).
+    const zip64Eocd = Buffer.from(valid);
+    zip64Eocd.writeUInt16LE(0xffff, zip64Eocd.length - 22 + 8);
+    const zip64EocdRes = extractDocxText(zip64Eocd);
+    assert.equal(zip64EocdRes.ok, false);
+    if (!zip64EocdRes.ok) {
+        assert.equal(zip64EocdRes.format, 'zip');
+        assert.match(zip64EocdRes.detail, /ZIP64 archive not supported/);
+    }
+
+    // Per-entry ZIP64 sentinel (uncompressedSize = 0xffffffff).
+    const zip64Entry = buildZip([
+        {
+            name: 'word/document.xml',
+            data: wrapDocumentXml('<w:p><w:r><w:t>ok</w:t></w:r></w:p>'),
+            method: 8,
+            overrideUncompressedSize: 0xffffffff,
+        },
+    ]);
+    const zip64EntryRes = extractDocxText(zip64Entry);
+    assert.equal(zip64EntryRes.ok, false);
+    if (!zip64EntryRes.ok) {
+        assert.equal(zip64EntryRes.format, 'docx');
+        assert.match(zip64EntryRes.detail, /ZIP64 entry not supported/);
+    }
+});

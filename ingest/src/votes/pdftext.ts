@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { extractDocxText } from './docx.ts';
 
 const PDF_MAGIC_SCAN_BYTES = 1024;
+const MAX_PDFTOTEXT_STDERR_CHARS = 500;
 
 export type MinutesDocumentFormat = 'pdf' | 'docx' | 'zip' | 'unknown';
 
@@ -42,7 +43,7 @@ export type PdfToTextSpawn = (
 ) => {
     stdout?: NodeJS.ReadableStream | null;
     stderr?: NodeJS.ReadableStream | null;
-    on(event: 'close', listener: (code: number | null) => void): unknown;
+    on(event: 'close', listener: (code: number | null, signal?: NodeJS.Signals | null) => void): unknown;
     on(event: 'error', listener: (err: Error) => void): unknown;
 };
 
@@ -170,21 +171,27 @@ async function runPdfToText(
     spawnFn: PdfToTextSpawn,
 ): Promise<ExtractMinutesResult> {
     const child = spawnFn('pdftotext', ['-layout', file, '-']);
-    const closed = new Promise<number | null>((resolve, reject) => {
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
         child.on('error', reject);
-        child.on('close', (code) => resolve(code));
+        child.on('close', (code, signal) => resolve({ code, signal: signal ?? null }));
     });
-    const [out, err, code] = await Promise.all([
+    const [out, err, { code, signal }] = await Promise.all([
         readStream(child.stdout),
         readStream(child.stderr),
         closed,
     ]);
+    if (code === null) {
+        throw new Error(`pdftotext terminated by signal ${signal ?? 'unknown'}`);
+    }
     if (code === 0) return { ok: true, format: 'pdf', text: out };
     const trimmedErr = err.trim();
+    const cappedErr = trimmedErr.length > MAX_PDFTOTEXT_STDERR_CHARS
+        ? `${trimmedErr.slice(0, MAX_PDFTOTEXT_STDERR_CHARS)}...`
+        : trimmedErr;
     return {
         ok: false,
         format: 'pdf',
         reason: 'pdf-extract-failed',
-        detail: `pdftotext exited ${code}${trimmedErr ? `: ${trimmedErr}` : ''}`,
+        detail: `pdftotext exited ${code}${cappedErr ? `: ${cappedErr}` : ''}`,
     };
 }

@@ -52,6 +52,7 @@ function findDocumentEntry(
 
     const diskNumber = buf.readUInt16LE(eocd + 4);
     const cdDiskNumber = buf.readUInt16LE(eocd + 6);
+    const diskEntryCount = buf.readUInt16LE(eocd + 8);
     const entryCount = buf.readUInt16LE(eocd + 10);
     const cdSize = buf.readUInt32LE(eocd + 12);
     const cdOffset = buf.readUInt32LE(eocd + 16);
@@ -59,8 +60,16 @@ function findDocumentEntry(
     if (diskNumber !== 0 || cdDiskNumber !== 0) {
         return { ok: false, detail: 'multi-disk ZIP archive not supported' };
     }
-    if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    if (
+        diskEntryCount === 0xffff
+        || entryCount === 0xffff
+        || cdSize === 0xffffffff
+        || cdOffset === 0xffffffff
+    ) {
         return { ok: false, detail: 'ZIP64 archive not supported' };
+    }
+    if (diskEntryCount !== entryCount) {
+        return { ok: false, detail: 'corrupt ZIP EOCD entry count mismatch' };
     }
     const cdEnd = cdOffset + cdSize;
     if (cdOffset > eocd || cdEnd > eocd) {
@@ -125,6 +134,13 @@ function readZipEntryData(
     cdOffset: number,
     maxOutputBytes: number,
 ): { ok: true; data: Buffer } | { ok: false; detail: string } {
+    if (
+        entry.compressedSize === 0xffffffff
+        || entry.uncompressedSize === 0xffffffff
+        || entry.localHeaderOffset === 0xffffffff
+    ) {
+        return { ok: false, detail: 'ZIP64 entry not supported' };
+    }
     if ((entry.flags & ZIP_FLAG_ENCRYPTED) !== 0) {
         return { ok: false, detail: 'word/document.xml is encrypted' };
     }
@@ -169,6 +185,13 @@ function readZipEntryData(
     }
 }
 
+function isValidXmlCodePoint(code: number): boolean {
+    return Number.isFinite(code)
+        && code >= 1
+        && code <= 0x10ffff
+        && (code < 0xd800 || code > 0xdfff);
+}
+
 function decodeXmlEntities(text: string): string {
     return text.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (full, entity: string) => {
         if (entity === 'amp') return '&';
@@ -176,13 +199,13 @@ function decodeXmlEntities(text: string): string {
         if (entity === 'gt') return '>';
         if (entity === 'quot') return '"';
         if (entity === 'apos') return "'";
-        if (entity.startsWith('#x') || entity.startsWith('#X')) {
+        if (entity.startsWith('#x')) {
             const code = Number.parseInt(entity.slice(2), 16);
-            return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+            return isValidXmlCodePoint(code) ? String.fromCodePoint(code) : full;
         }
         if (entity.startsWith('#')) {
             const code = Number.parseInt(entity.slice(1), 10);
-            return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+            return isValidXmlCodePoint(code) ? String.fromCodePoint(code) : full;
         }
         return full;
     });
@@ -203,14 +226,19 @@ function findTagEnd(xml: string, start: number): number {
     return -1;
 }
 
-function detectWordPrefix(rawTag: string, fallbackPrefix: string): string {
+function escapeRegex(literal: string): string {
+    return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function detectWordPrefix(rawTag: string, tagPrefix: string): string | null {
     for (const ns of WML_NAMESPACES) {
-        const prefixed = rawTag.match(new RegExp(`xmlns:([A-Za-z_][\\w.-]*)=(["'])${ns}\\2`));
+        const escaped = escapeRegex(ns);
+        const prefixed = rawTag.match(new RegExp(`xmlns:([A-Za-z_][\\w.-]*)=(["'])${escaped}\\2`));
         if (prefixed) return prefixed[1];
-        const defaultNs = rawTag.match(new RegExp(`xmlns=(["'])${ns}\\1`));
+        const defaultNs = rawTag.match(new RegExp(`xmlns=(["'])${escaped}\\1`));
         if (defaultNs) return '';
     }
-    return fallbackPrefix;
+    return tagPrefix === 'w' ? 'w' : null;
 }
 
 export function parseDocumentXmlText(
@@ -298,7 +326,7 @@ export function parseDocumentXmlText(
         const prefix = colon >= 0 ? tagName.slice(0, colon) : '';
         const local = colon >= 0 ? tagName.slice(colon + 1) : tagName;
 
-        const isWordTag = wPrefix === null ? (prefix === 'w' || prefix === '') : prefix === wPrefix;
+        const isWordTag = wPrefix === null ? prefix === 'w' : prefix === wPrefix;
         const isSkippedSubtree =
             (local === 'Fallback' && prefix !== '')
             || (isWordTag && local === 'del');
@@ -310,8 +338,11 @@ export function parseDocumentXmlText(
         if (skipDepth > 0) continue;
 
         if (!isClosing && local === 'document' && wPrefix === null) {
-            wPrefix = detectWordPrefix(raw, prefix);
-            sawWordRoot = true;
+            const detected = detectWordPrefix(raw, prefix);
+            if (detected !== null) {
+                wPrefix = detected;
+                sawWordRoot = true;
+            }
             continue;
         }
 
@@ -362,6 +393,9 @@ export function parseDocumentXmlText(
 
     if (!sawWordRoot) {
         return { ok: false, detail: 'word/document.xml does not contain a WordprocessingML document root' };
+    }
+    if (inText || paraStack.length > 0 || rowStack.length > 0 || cellStack.length > 0 || skipDepth > 0) {
+        return { ok: false, detail: 'truncated or unbalanced XML in word/document.xml' };
     }
     return { ok: true, text: out.join('\n') };
 }
