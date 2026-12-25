@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { applyMinutesPdf } from './apply.ts';
+import { applyMinutesPdf, unparseableObservationHash } from './apply.ts';
+import { buildZip, wrapDocumentXml } from '../../test/docxFixture.ts';
+import { extractMinutesText, extractPdfText } from './pdftext.ts';
 import { MINUTES_PARSER_VERSION } from './types.ts';
 
 const fixture = readFileSync(
@@ -242,4 +246,116 @@ test('unknown last names are dropped but printed counts stay', async () => {
     assert.equal(consent.yayCount, 5);
     assert.equal(consent.votes.length, 4);
     assert.ok(!consent.votes.some((v) => v.personId === ALEXANDER));
+});
+
+test('docx minutes bytes extract and apply votes end-to-end without pdftotext', async () => {
+    const h = collectApply();
+    const xml = wrapDocumentXml([
+        '<w:p><w:r><w:t>Town of Thompson&#x2019;s Station</w:t></w:r></w:p>',
+        '<w:p><w:r><w:t>Board of Mayor and Aldermen Meeting Minutes</w:t></w:r></w:p>',
+        '<w:p><w:r><w:t>June 9, 2026, 6:00 p.m.</w:t></w:r></w:p>',
+        '<w:p><w:r><w:t>Members and staff attending were Mayor Brian Stover, Vice Mayor Shaun Alexander, Aldermen Harry King, Kreis White, and Bob Whitmer, Town Administrator Micah Wood.</w:t></w:r></w:p>',
+        '<w:p><w:r><w:t>Alderman White made a motion to approve the Consent Agenda. The motion was seconded by Alderman King.</w:t></w:r></w:p>',
+        '<w:p><w:r><w:t>The motion passed with the following vote:</w:t></w:r></w:p>',
+        '<w:p><w:r><w:t>5-Yay Votes: Alexander, King, Stover, White, Whitmer</w:t></w:r></w:p>',
+        '<w:p><w:r><w:t>0-Nay Votes:</w:t></w:r></w:p>',
+    ].join(''));
+    const docxBytes = buildZip([{ name: 'word/document.xml', data: xml, method: 8, useDataDescriptor: true }]);
+
+    let spawnCalled = false;
+    const result = await applyMinutesPdf(
+        {
+            extractMinutesText: (bytes) => extractMinutesText(bytes, (() => {
+                spawnCalled = true;
+                throw new Error('pdftotext should not be invoked for docx');
+            }) as never),
+            oc: h.deps.oc,
+        },
+        { ...june9Input, pdfBytes: docxBytes },
+    );
+
+    assert.equal(spawnCalled, false);
+    assert.deepEqual(result, { action: 'applied', meetingId: 'champds-377', resultCount: 1 });
+    assert.equal(h.calls.filter((c) => c.op === 'upsertVotes').length, 1);
+    const obs = h.calls.find((c) => c.op === 'obs');
+    assert.ok(obs);
+    const obsPayload = obs.payload as { source: string; contentHash: string; meetingId: string };
+    assert.equal(obsPayload.source, 'champds:votes:999');
+    assert.equal(obsPayload.meetingId, 'champds-377');
+    assert.match(obsPayload.contentHash, /^1:[0-9a-f]{64}$/);
+});
+
+test('damaged PDF returns unparseable and records distinct unparseable observation', async () => {
+    const h = collectApply();
+    const damagedPdf = Buffer.from('%PDF-1.4\ncorrupt');
+    const failingSpawn = () => {
+        const child = new EventEmitter() as EventEmitter & { stdout: Readable; stderr: Readable };
+        child.stdout = Readable.from(['']);
+        child.stderr = Readable.from(['Syntax Error: Couldn\'t read xref table']);
+        child.stdout.on('end', () => queueMicrotask(() => child.emit('close', 1)));
+        return child;
+    };
+
+    const result = await applyMinutesPdf(
+        {
+            extractMinutesText: (bytes) => extractMinutesText(bytes, failingSpawn as never),
+            oc: h.deps.oc,
+        },
+        { ...june9Input, pdfBytes: damagedPdf },
+    );
+
+    assert.equal(result.action, 'unparseable');
+    if (result.action === 'unparseable') {
+        assert.equal(result.format, 'pdf');
+        assert.equal(result.reason, 'pdf-extract-failed');
+        assert.match(result.detail, /pdftotext exited 1/);
+    }
+    assert.equal(h.calls.filter((c) => c.op === 'upsertVotes').length, 0);
+    assert.equal(h.calls.filter((c) => c.op === 'listMeetings').length, 0);
+    const obs = h.calls.find((c) => c.op === 'obs');
+    assert.deepEqual(obs?.payload, {
+        source: 'champds:votes:999',
+        contentHash: unparseableObservationHash('pdf-extract-failed', damagedPdf),
+        meetingId: 'aug11_2026',
+    });
+});
+
+test('unsupported attachment format skips pdftotext and records unparseable observation', async () => {
+    const h = collectApply();
+    const htmlBytes = Buffer.from('<!DOCTYPE html><html><body>Not found</body></html>');
+    let spawnCalled = false;
+
+    const result = await applyMinutesPdf(
+        {
+            extractPdfText: (bytes) => extractPdfText(bytes, (() => {
+                spawnCalled = true;
+                throw new Error('should not run pdftotext');
+            }) as never),
+            oc: h.deps.oc,
+        },
+        { ...june9Input, pdfBytes: htmlBytes },
+    );
+
+    assert.equal(spawnCalled, false);
+    assert.equal(result.action, 'unparseable');
+    if (result.action === 'unparseable') {
+        assert.equal(result.format, 'unknown');
+        assert.equal(result.reason, 'unsupported-format');
+    }
+    assert.equal(h.calls.filter((c) => c.op === 'upsertVotes').length, 0);
+    const obs = h.calls.find((c) => c.op === 'obs');
+    assert.deepEqual(obs?.payload, {
+        source: 'champds:votes:999',
+        contentHash: unparseableObservationHash('unsupported-format', htmlBytes),
+        meetingId: 'aug11_2026',
+    });
+});
+
+test('unexpected extractor errors still propagate instead of becoming unparseable', async () => {
+    const h = collectApply();
+    h.deps.extractPdfText = async () => {
+        throw new Error('OC API 500');
+    };
+    await assert.rejects(() => applyMinutesPdf(h.deps, june9Input), /OC API 500/);
+    assert.equal(h.calls.filter((c) => c.op === 'obs').length, 0);
 });
