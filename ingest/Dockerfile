@@ -1,12 +1,12 @@
-# node:22.23.4-bookworm-slim linux/amd64 (thinkstation is x86_64).
+# node:22.24.0-bookworm-slim linux/amd64 (thinkstation is x86_64).
 # Pinned on first thinkstation pull the same way pgsync/Dockerfile does.
-FROM node:22.23.4-bookworm-slim@sha256:9f0dde62d10e7ff7a310ecaebd66225f6b46c17e6cb778449a77b05d3541bea2 AS build
+FROM node:22.24.0-bookworm-slim@sha256:3f85f6ebae3420802287ac84c5d8f12390b5b594d1348c23940151ea59a2e3e6 AS build
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
 COPY src ./src
 RUN npm ci && npm run build && npm prune --omit=dev
 
-FROM node:22.23.4-bookworm-slim@sha256:9f0dde62d10e7ff7a310ecaebd66225f6b46c17e6cb778449a77b05d3541bea2
+FROM node:22.24.0-bookworm-slim@sha256:3f85f6ebae3420802287ac84c5d8f12390b5b594d1348c23940151ea59a2e3e6
 WORKDIR /app
 ENV NODE_ENV=production
 RUN apt-get update \
